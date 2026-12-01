@@ -26,13 +26,33 @@ def parse_schedule(s):
     else:raise ValueError(f"Invalid time: {t}")
     yr=datetime.now(timezone.utc).year
     return datetime.strptime(f"{day:02d} {mon} {yr} {h:02d}:{mi:02d}","%d %b %Y %H:%M").replace(tzinfo=timezone.utc)
+def parse_stored_schedule(sched,now=None):
+    """Parse a stored "DD Mon HH:MM GMT" schedule into an aware UTC datetime.
+
+    The stored string has no year, so pick the year that puts the date closest
+    to now. This keeps reminders working for matches scheduled across New Year
+    (e.g. a "02 Jan" match confirmed on 30 Dec).
+    """
+    now=now or datetime.now(timezone.utc)
+    text=str(sched).replace(" GMT","").strip()
+    best=None
+    for yr in (now.year-1,now.year,now.year+1):
+        try:
+            dt=datetime.strptime(f"{yr} {text}","%Y %d %b %H:%M").replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue  # e.g. 29 Feb in a non-leap year
+        if best is None or abs((dt-now).total_seconds())<abs((best-now).total_seconds()):
+            best=dt
+    if best is None:raise ValueError(f"Unrecognised schedule: {sched!r}")
+    return best
+
 RANKS=[(0,"Awakened"),(900,"Adept"),(1000,"Elementalist"),(1050,"Master"),(1100,"Ascendant"),(1150,"Avatar")]
 # Commands allowed while the emergency command lock is enabled.
 LEAGUE_ADMIN_COMMANDS={
     "setup run","setup reset","scrimbot setup","scrimbot reset","setchannel",
     "guide","matchrules","scrimguide",
     "league create","league delete","league end","league finals","league tiebreaker","league grandfinal",
-    "deleteteam","resetallteams","resetteams","scrimban","forcecaptainswap","forcekick","forcenamechange",
+    "deleteteam","resetallteams","resetteams","scrimban","forcecaptainswap","removecaptain","forcekick","forcenamechange",
     "schedulestatus","closematch","mmr adjust","recordadjust",
     "generatematch week","test generatematches","leaderboard","teaminfoall","backup","restore",
     "tournament setup","tournament close-reg","tournament start","tournament nextround",
@@ -75,6 +95,7 @@ bot=commands.Bot(command_prefix="!",intents=intents,tree_cls=EGLCommandTree)
 # message is stored in SQLite and its View is reattached to the exact message on
 # startup. Short-lived ephemeral workflows intentionally do not use this system.
 _persistent_restore_done = False
+_first_ready_done = False
 _persistent_factories = {}
 
 async def persist_interaction(message, view_type, object_id, state=None, register=True):
@@ -392,19 +413,19 @@ async def scrim_max_players(sid):
 async def scrim_signups_active(sid):
     max_p=await scrim_max_players(sid)
     async with aiosqlite.connect(DB)as db:
-        async with db.execute("SELECT user_id FROM scrim_signups_v2 WHERE sid=? ORDER BY position ASC LIMIT ?",(sid,max_p))as c:
+        async with db.execute("SELECT user_id FROM scrim_signups_v2 WHERE sid=? ORDER BY position ASC, rowid ASC LIMIT ?",(sid,max_p))as c:
             return[r[0]for r in await c.fetchall()]
 
 async def scrim_queue_list(sid):
     max_p=await scrim_max_players(sid)
     async with aiosqlite.connect(DB)as db:
-        async with db.execute("SELECT user_id FROM scrim_signups_v2 WHERE sid=? AND position>=? ORDER BY position ASC",(sid,max_p))as c:
+        async with db.execute("SELECT user_id FROM scrim_signups_v2 WHERE sid=? ORDER BY position ASC, rowid ASC LIMIT -1 OFFSET ?",(sid,max_p))as c:
             return[r[0]for r in await c.fetchall()]
 
 async def scrim_next_queue(sid):
     max_p=await scrim_max_players(sid)
     async with aiosqlite.connect(DB)as db:
-        async with db.execute("SELECT user_id FROM scrim_signups_v2 WHERE sid=? AND position>=? ORDER BY position ASC LIMIT 1",(sid,max_p))as c:
+        async with db.execute("SELECT user_id FROM scrim_signups_v2 WHERE sid=? ORDER BY position ASC, rowid ASC LIMIT 1 OFFSET ?",(sid,max_p))as c:
             r=await c.fetchone();return r[0]if r else None
 
 async def get_player_mmr(gid,uid):
@@ -543,6 +564,37 @@ def team_captain_ids(t):
     if not t:return []
     return [str(uid) for uid in (t.get("captain_id"),t.get("secondary_captain_id")) if uid]
 
+async def normalize_captains(guild,gid,team_key):
+    """Repair captain fields after a member leaves/is removed.
+
+    - A second captain who is no longer on the team is cleared.
+    - If the primary captain is gone, the second captain is promoted, otherwise
+      the next remaining member becomes captain.
+    Returns the updated team dict (or None if the team no longer exists).
+    """
+    t=await team_get(gid,team_key)
+    if not t:return None
+    members=[str(m) for m in t["members"]]
+    cap=str(t["captain_id"]) if t.get("captain_id") else None
+    sec=str(t["secondary_captain_id"]) if t.get("secondary_captain_id") else None
+    new_cap,new_sec=cap,sec
+    if new_sec and (new_sec not in members or new_sec==new_cap):new_sec=None
+    if new_cap not in members:
+        if new_sec:new_cap,new_sec=new_sec,None
+        elif members:new_cap=members[0]
+    if (new_cap,new_sec)!=(cap,sec) and new_cap in members:
+        async with aiosqlite.connect(DB)as db:
+            await db.execute("UPDATE teams SET captain_id=?,secondary_captain_id=? WHERE guild_id=? AND name=?",(new_cap,new_sec,gid,t["name"]))
+            await db.commit()
+        cr=find_role(guild,"Captain") if guild else None
+        nm=guild.get_member(int(new_cap)) if guild else None
+        if nm and cr and cr not in nm.roles:
+            try:await nm.add_roles(cr,reason=f"Promoted to captain of {t['display']}")
+            except Exception:pass
+        t["captain_id"],t["secondary_captain_id"]=new_cap,new_sec
+        t["promoted"]=new_cap if new_cap!=cap else None
+    return t
+
 async def need_captain(i):
     t=await team_by_player(str(i.guild_id),str(i.user.id))
     if not t:await i.response.send_message("\u274c Not on team.",ephemeral=True);return False
@@ -672,8 +724,13 @@ class UnderdogBanView(discord.ui.View):
         if not state:
             await interaction.response.send_message("This Underdog ban is no longer available.", ephemeral=True)
             return None
-        if str(interaction.user.id) != str(state["captain_id"]):
-            await interaction.response.send_message("Only the designated Underdog captain can use this selection.", ephemeral=True)
+        # Any CURRENT captain (primary or second) of the Underdog team may ban.
+        # Fall back to the captain saved at match creation if the team record
+        # can no longer be found.
+        underdog_team = await team_get(state["guild_id"], state["underdog_team"])
+        allowed = team_captain_ids(underdog_team) if underdog_team else [str(state["captain_id"])]
+        if str(interaction.user.id) not in allowed:
+            await interaction.response.send_message("Only a captain of the Underdog team can use this selection.", ephemeral=True)
             return None
         async with aiosqlite.connect(DB) as db:
             async with db.execute(
@@ -810,7 +867,8 @@ async def create_underdog_announcement(guild, thread, match_id, team1_display, t
     if not underdog or not opponent:
         log.warning("Underdog announcement skipped for match %s: a team record no longer exists.", match_id)
         return None
-    captain_id = state["captain_id"]
+    captain_ids = team_captain_ids(underdog) or [str(state["captain_id"])]
+    captain_mentions = " / ".join(f"<@{cid}>" for cid in captain_ids)
     underdog_role = guild.get_role(int(underdog["role_id"])) if underdog.get("role_id") else None
     opponent_role = guild.get_role(int(opponent["role_id"])) if opponent.get("role_id") else None
     underdog_mention = underdog_role.mention if underdog_role else f"**{underdog['display']}**"
@@ -818,7 +876,7 @@ async def create_underdog_announcement(guild, thread, match_id, team1_display, t
     content = (
         "**UNDERDOGS:**\n\n"
         f"{underdog_mention} has a lower rating than {opponent_mention} and receives one Ultimate ban against the opposing team.\n\n"
-        f"<@{captain_id}>, choose which Ultimate you want removed from the enemy team's selection using the dropdown menu below."
+        f"{captain_mentions}, choose which Ultimate you want removed from the enemy team's selection using the dropdown menu below."
     )
     view = UnderdogBanView(match_id)
     try:
@@ -874,9 +932,16 @@ class MapVoteView(discord.ui.View):
                 await i.response.send_message("This match is no longer open for map voting.",ephemeral=True);return
             gid=str(i.guild_id)
             t1=await team_get(gid,row["team1"]);t2=await team_get(gid,row["team2"])
-            caps=team_captain_ids(t1)+team_captain_ids(t2)
-            if uid not in caps:
+            caps1=team_captain_ids(t1);caps2=team_captain_ids(t2)
+            if uid not in caps1+caps2:
                 await i.response.send_message("Captains only.",ephemeral=True);return
+            # One vote per TEAM: with second captains, both captains of the same
+            # team must not be able to decide the map on their own.
+            my_caps=caps1 if uid in caps1 else caps2
+            async with db.execute("SELECT user_id FROM map_votes WHERE match_id=?",(self.mid,)) as cur:
+                voters={str(r[0]) for r in await cur.fetchall()}
+            if voters & set(my_caps):
+                await i.response.send_message("Your team has already voted.",ephemeral=True);return
             try:
                 await db.execute("INSERT INTO map_votes(match_id,user_id,map_name) VALUES(?,?,?)",(self.mid,uid,mn))
             except aiosqlite.IntegrityError:
@@ -1140,8 +1205,9 @@ class ScheduleConfirmView(discord.ui.View):
         gid=str(i.guild_id)
         async with aiosqlite.connect(DB)as db:
             db.row_factory=aiosqlite.Row
-            async with db.execute("SELECT team1,team2 FROM matches WHERE id=?",(self.mid,))as cur:row=await cur.fetchone()
+            async with db.execute("SELECT team1,team2,map,overseer_id,winner FROM matches WHERE id=?",(self.mid,))as cur:row=await cur.fetchone()
         if not row:await i.response.send_message("Match not found.",ephemeral=True);return
+        if row["winner"] is not None:await i.response.send_message("This match has already been resolved.",ephemeral=True);return
         team=await captain_team(gid,self.actor_id)
         await record_sched_event(gid,self.mid,team or "?","confirm",self.sched)
         async with aiosqlite.connect(DB)as db:await db.execute("UPDATE matches SET scheduled=?, reminder_sent=0 WHERE thread_id=?",(self.sched,self.thread_id));await db.commit()
@@ -1161,20 +1227,39 @@ class ScheduleConfirmView(discord.ui.View):
             f"\n🚫 **Underdog Ban:** {underdog_state['banned_ultimate'] or 'Pending'}\n\n"
             if underdog_state else "\n\n"
         )
-        confirmation=await i.channel.send(
-            content=f"📅 **Confirmed!** Match scheduled: **{self.sched}**\n"
-                    f"🕐 Your time: <t:{self.unix}:f>"
-                    f"{underdog_line}"
-                    f"First {overseer_ping} to Click **👁️ Spectate Match** will record the match. "
-                    "Overseer's VC will be turned OFF and will NOT interfere with your match.",
-            view=OverseerSpectateView(self.mid)
-        )
-        await persist_interaction(confirmation,"overseer",self.mid,{})
+        # On a reschedule, keep the Overseer who already claimed the match and the
+        # map that was already voted, instead of opening a new claim and a new vote.
+        existing_overseer=row["overseer_id"]
+        existing_map=row["map"]
+        map_line=f"🗺️ **Map:** {existing_map}\n" if existing_map else ""
+        if existing_overseer:
+            overseer_text=(f"👁️ **Overseer spectating:** <@{existing_overseer}>\n"
+                           "🎥 **Recording the match only — VC must remain OFF.**")
+            confirm_view=None
+        else:
+            overseer_text=(f"First {overseer_ping} to Click **👁️ Spectate Match** will record the match. "
+                           "Overseer's VC will be turned OFF and will NOT interfere with your match.")
+            confirm_view=OverseerSpectateView(self.mid)
+        send_kwargs={"content":f"📅 **Confirmed!** Match scheduled: **{self.sched}**\n"
+                               f"🕐 Your time: <t:{self.unix}:f>"
+                               f"{underdog_line}"
+                               f"{map_line}"
+                               f"{overseer_text}"}
+        if confirm_view is not None:send_kwargs["view"]=confirm_view
+        confirmation=await i.channel.send(**send_kwargs)
+        if confirm_view is not None:
+            await persist_interaction(confirmation,"overseer",self.mid,{})
         if underdog_state:
             async with aiosqlite.connect(DB) as db:
                 await db.execute("UPDATE underdog_bans SET schedule_message_id=? WHERE match_id=?", (str(confirmation.id), self.mid))
                 await db.commit()
-        await send_map_vote(i.channel,self.mid)
+        if not existing_map:
+            # Don't post a second vote if the first one is still open.
+            async with aiosqlite.connect(DB) as db:
+                async with db.execute("SELECT 1 FROM persistent_interactions WHERE view_type='map_vote' AND object_id=? AND active=1 LIMIT 1",(str(self.mid),)) as cur:
+                    open_vote=await cur.fetchone()
+            if not open_vote:
+                await send_map_vote(i.channel,self.mid)
     @discord.ui.button(label="\u274c Decline",style=discord.ButtonStyle.red,custom_id="egl_schedule:decline")
     async def decline(self,i,btn):
         if not await self._check(i):return
@@ -1230,41 +1315,41 @@ class ResultConfirmView(discord.ui.View):
                 await i.response.send_message("Match not found.",ephemeral=True);return
             if match["winner"] is not None:
                 await i.response.send_message("This match has already been recorded.",ephemeral=True);return
-            await retire_match_interactions(gid,match["id"],self.thread_id)
-
             finals_type=int(match["is_finals"] or 0)
-            if finals_type in (1,3):
+            if finals_type in (1,2,3):
+                # Scores are always reported winner-first (e.g. 3-1 means the
+                # winner won 3 rounds), so only the shape of the score is checked.
                 try:
                     sa,sb=[int(x) for x in score.split("-")]
                 except Exception:
                     await i.response.send_message("\u274c Finals results must be a BO5 score such as **3-0**, **3-1**, or **3-2**.",ephemeral=True);return
-                if sorted((sa,sb)) not in ([0,3],[1,3],[2,3]):
-                    await i.response.send_message("\u274c Finals results must be **3-0**, **3-1**, or **3-2**.",ephemeral=True);return
-                if winner != (match["team1"] if sa > sb else match["team2"]):
-                    await i.response.send_message("\u274c The winner does not match the BO5 score.",ephemeral=True);return
+                if (sa,sb) not in ((3,0),(3,1),(3,2)):
+                    await i.response.send_message("\u274c Finals results must be **3-0**, **3-1**, or **3-2** (winner first).",ephemeral=True);return
+                if winner not in (match["team1"],match["team2"]):
+                    await i.response.send_message("\u274c The winner is not one of the two teams in this match.",ephemeral=True);return
 
-            if finals_type in (1,3):
-                # Finals do not change regular-season MMR or W/L.
-                await db.execute(
-                    "UPDATE matches SET score=?,winner=? WHERE id=? AND winner IS NULL",
-                    (score,winner,match["id"])
-                )
-            else:
+            # Claim the match first; only the click that claims it may change MMR.
+            cur=await db.execute("UPDATE matches SET score=?,winner=? WHERE id=? AND winner IS NULL",(score,winner,match["id"]))
+            if cur.rowcount!=1:
+                await db.commit()
+                await i.response.send_message("This match has already been recorded.",ephemeral=True);return
+            if finals_type not in (1,2,3):
+                # Finals, tiebreakers and the Grand Final do not change regular-season MMR or W/L.
                 await db.execute("UPDATE teams SET wins=wins+1,mmr=mmr+? WHERE guild_id=? AND name=?",(delta,gid,w_key))
                 await db.execute("UPDATE teams SET losses=losses+1,mmr=mmr-? WHERE guild_id=? AND name=?",(delta,gid,l_key))
-                await db.execute("UPDATE matches SET score=?,winner=? WHERE id=? AND winner IS NULL",(score,winner,match["id"]))
             await db.commit()
+        await retire_match_interactions(gid,match["id"],self.thread_id)
 
         c=self.cfg
-        finals_type=int(match["is_finals"] or 0)
-        if finals_type in (1,3):
+        w_disp=rep_disp if self.won else opp_disp
+        if finals_type in (1,2,3):
             try:
                 sa,sb=[int(x) for x in score.split("-")]
             except Exception:
                 sa,sb=0,0
             if finals_type==1:
-                wp,lp=sa,sb
-                if winner==match["team2"]:wp,lp=sb,sa
+                # Winner-first score: the winner earned the larger number.
+                wp,lp=max(sa,sb),min(sa,sb)
                 msg=(
                     f"\U0001f3c6 **FINALS RESULT** \U0001f3c6\n\n"
                     f"**{winner} {score} {l_disp}**\n\n"
@@ -1272,6 +1357,12 @@ class ResultConfirmView(discord.ui.View):
                     f"\u2022 **{winner}: +{wp}**\n"
                     f"\u2022 **{l_disp}: +{lp}**\n\n"
                     f"Round-robin Finals match recorded."
+                )
+            elif finals_type==2:
+                msg=(
+                    f"\U0001f3c6\U0001f525 **GRAND FINAL RESULT** \U0001f525\U0001f3c6\n\n"
+                    f"**{winner} {score} {l_disp}**\n\n"
+                    f"\U0001f451 **{winner}** are the champions! No regular-season MMR/W-L is changed."
                 )
             else:
                 msg=(
@@ -1294,8 +1385,8 @@ class ResultConfirmView(discord.ui.View):
                     await rc.send(
                         f"\u26a1 **{winner} {score} {l_disp}**\n"
                         f"Winner: **{winner}**\n"
-                        f"**{w_key}**: **{w_before} \u2192 {w_after} MMR** (**+{delta} MMR**)\n"
-                        f"**{l_key}**: **{l_before} \u2192 {l_after} MMR** (**-{delta} MMR**)\n"
+                        f"**{w_disp}**: **{w_before} \u2192 {w_after} MMR** (**+{delta} MMR**)\n"
+                        f"**{l_disp}**: **{l_before} \u2192 {l_after} MMR** (**-{delta} MMR**)\n"
                         f"Confirmed by both captains."
                     )
 
@@ -1350,7 +1441,7 @@ class ResultConfirmView(discord.ui.View):
                 log.warning("Could not permanently delete match result thread %s.",self.thread_id)
 
         for c2 in self.children:c2.disabled=True
-        if finals_type in (1,3):
+        if finals_type in (1,2,3):
             await i.response.edit_message(content=f"\U0001f3c6 **Finals result recorded!**\n**{winner} {score} {l_disp}**",view=self)
         else:
             w_t=await team_get(gid,w_key);l_t=await team_get(gid,l_key)
@@ -1372,7 +1463,10 @@ class ResultConfirmView(discord.ui.View):
         if datetime.now(timezone.utc).timestamp() >= self.expires_at:
             await i.response.edit_message(content="⌛ This result confirmation has expired.",view=None)
             await retire_interaction(i.message.id);return
-        if str(i.user.id)!=self.ocid:await i.response.send_message("Other captain only.",ephemeral=True);return
+        # Same rule as Confirm: either captain of the opposing team may dispute.
+        opponent_team=await team_get(self.gid,self.opp_key)
+        allowed=team_captain_ids(opponent_team) or [str(self.ocid)]
+        if str(i.user.id) not in allowed:await i.response.send_message("Other captain only.",ephemeral=True);return
         for c in self.children:c.disabled=True
         await i.response.edit_message(content="\u26a0\ufe0f **Result disputed!** Contact a League Admin to resolve.",view=self)
         await retire_interaction(i.message.id)
@@ -1393,7 +1487,10 @@ class ScrimSignupView(discord.ui.View):
         count=await scrim_signup_count(sid)
         max_p=await scrim_max_players(sid)
         async with aiosqlite.connect(DB)as db:
-            await db.execute("INSERT OR IGNORE INTO scrim_signups_v2 VALUES(?,?,?,?)",(sid,gid,uid,count));await db.commit()
+            # Next free position (safe even if older data has gaps).
+            async with db.execute("SELECT COALESCE(MAX(position)+1,0) FROM scrim_signups_v2 WHERE sid=?",(sid,))as c:
+                next_pos=(await c.fetchone())[0]
+            await db.execute("INSERT OR IGNORE INTO scrim_signups_v2 VALUES(?,?,?,?)",(sid,gid,uid,next_pos));await db.commit()
         active=count<max_p
         status="You're in the scrim!"if active else f"You're up next (#{count-max_p+1} in queue)."
         await i.response.send_message(f"\u2705 Signed up! {status}",ephemeral=True)
@@ -1497,11 +1594,20 @@ async def scrim_leave(i,gid,sid):
         async with db.execute("SELECT position FROM scrim_signups_v2 WHERE sid=? AND user_id=?",(sid,uid))as c:
             r=await c.fetchone()
     if not r:await i.response.send_message("\u274c You're not signed up to this scrim.",ephemeral=True);return
-    pos=r[0]
-    async with aiosqlite.connect(DB)as db:
-        await db.execute("DELETE FROM scrim_signups_v2 WHERE sid=? AND user_id=?",(sid,uid));await db.commit()
     max_p=await scrim_max_players(sid)
-    was_active=pos<max_p
+    active_before=await scrim_signups_active(sid)
+    was_active=uid in active_before
+    queue_before=await scrim_queue_list(sid)
+    async with aiosqlite.connect(DB)as db:
+        await db.execute("DELETE FROM scrim_signups_v2 WHERE sid=? AND user_id=?",(sid,uid))
+        # Renumber the remaining signups 0..n-1 so positions never have gaps or
+        # duplicates. The first queued player automatically moves into the
+        # scrim when an active player leaves.
+        async with db.execute("SELECT user_id FROM scrim_signups_v2 WHERE sid=? ORDER BY position ASC, rowid ASC",(sid,))as c:
+            remaining=[row[0] for row in await c.fetchall()]
+        for idx,ruid in enumerate(remaining):
+            await db.execute("UPDATE scrim_signups_v2 SET position=? WHERE sid=? AND user_id=?",(idx,sid,ruid))
+        await db.commit()
     await i.response.send_message("\U0001f44b You've signed off.",ephemeral=True)
     th=await _scrim_thread(sid)
     g=bot.get_guild(int(gid))
@@ -1510,14 +1616,11 @@ async def scrim_leave(i,gid,sid):
             m=g.get_member(int(uid))
             if m:await th.remove_user(m)
         except:pass
-    if was_active:
-        nxt=await scrim_next_queue(sid)
-        if nxt:
-            async with aiosqlite.connect(DB)as db:
-                await db.execute("UPDATE scrim_signups_v2 SET position=? WHERE sid=? AND user_id=?",(pos,sid,nxt));await db.commit()
-            if th:
-                try:await th.send(f"\U0001f4e2 <@{nxt}> a spot opened up - you're in the scrim!")
-                except:pass
+    if was_active and queue_before:
+        nxt=queue_before[0]
+        if th:
+            try:await th.send(f"\U0001f4e2 <@{nxt}> a spot opened up - you're in the scrim!")
+            except:pass
     await update_scrim_embed(sid)
     await update_scrim_thread(sid)
 
@@ -1815,14 +1918,14 @@ async def guide_cmd(i):
     embed1.add_field(name="\u23f1\ufe0f Rules",value="- **24h cooldown** after leaving/disbanding\n- Returning players inherit **old team's MMR**",inline=False)
     await i.response.send_message(embed=embed1)
     flow_embed=discord.Embed(title="\U0001f451 Captain's Role & How a Match Works",color=0xe67e22)
-    flow_embed.add_field(name="What is the Captain?",value="The **captain** is the team leader. They:\n- Created the team\n- Invite & kick players\n- Vote on the map\n- Schedule matches\n- Report results\n\n*Only the captain can do these things!*",inline=False)
-    flow_embed.add_field(name="\U0001f504 Match Flow - Step by Step",value="**1.** Matches are generated every **Sunday 10pm GMT**\n**2.** A private thread appears in #matches for your team\n**3.** Both captains **vote on the map** in that thread\n**4.** Captain picks a time with `/schedule` - other captain confirms\n**5.** Play the match! (BO5, first to **3 wins**)\n**6.** Winning captain reports with `/match result` - other captain confirms\n**7.** Result posts to #results, MMR updates, done!\n",inline=False)
+    flow_embed.add_field(name="What is the Captain?",value="The **captain** is the team leader. They:\n- Created the team\n- Invite & kick players\n- Schedule matches\n- Vote on the map\n- Report results\n\nA team can have a **second captain** (`/addcaptain`) with the same powers.\n*Only captains can do these things!*",inline=False)
+    flow_embed.add_field(name="\U0001f504 Match Flow - Step by Step",value="**1.** Matches are generated every **Sunday 10pm GMT**\n**2.** A private thread appears in #matches for your team\n**3.** If your team is rated lower, your captain gets an **Underdog Ultimate ban**\n**4.** A captain uses `/schedule` to pick a day and time - the other captain confirms or counters\n**5.** Once the time is confirmed, both captains **vote on the map**\n**6.** Play the match! (BO5, first to **3 wins**)\n**7.** A captain reports with `/match result` - the other captain confirms\n**8.** Result posts to #results, MMR updates, done!\n",inline=False)
     flow_embed.set_footer(text="If you're ever confused, ask a League Admin!")
     await i.followup.send(embed=flow_embed)
     embed2=discord.Embed(title="\U0001f4cb Commands",color=0x5865F2)
-    embed2.add_field(name="\u2694\ufe0f Team",value="`/team create` - Start a team (you become captain)\n`/team invite @player` - Invite someone\n`/team kick @player` - Remove someone\n`/team leave` - Leave your team\n`/disband` - Delete your team\n`/captain swap @player` - Transfer captain\n`/teaminfo name:Name` - Look up any team",inline=False)
-    embed2.add_field(name="\U0001f4c5 Match *(captains only, in match thread)*",value="`/schedule 05 Aug 19:00` - Set match time (other captain confirms)\n`/match result opponent:Name score:2-1` - Report result",inline=False)
-    embed2.add_field(name="\U0001f4ca Stats",value="`/teaminfo name:Name` - Rank, MMR, progress bar\n`/leaderboard` - Full leaderboard (live)\n`/league status` - Season progress + top 4",inline=False)
+    embed2.add_field(name="\u2694\ufe0f Team",value="`/team create` - Start a team (you become captain)\n`/team invite @player` - Invite someone\n`/team kick @player` - Remove someone\n`/team leave` - Leave your team\n`/disband` - Delete your team\n`/captain swap @player` - Transfer captain\n`/addcaptain @player` - Add a second captain",inline=False)
+    embed2.add_field(name="\U0001f4c5 Match *(captains only, in match thread)*",value="`/schedule` - Pick a day and time from the menu (other captain confirms or counters)\n`/match result` - Pick the winner and score (other captain confirms)",inline=False)
+    embed2.add_field(name="\U0001f4ca Stats",value="`/teaminfo team:Name` - Rank, MMR, progress bar\n`/league status` - Season progress + top 4\nThe full live leaderboard is in #leaderboard",inline=False)
     embed2.set_footer(text="Questions? Ask a League Admin. Good luck, Goons!")
     await i.followup.send(embed=embed2)
 
@@ -2094,6 +2197,8 @@ async def league_create(i,name:str):
 async def league_delete(i):
     if not await need_admin(i):return
     gid=str(i.guild_id);c=await cfg_get(gid)
+    if not c:
+        await i.response.send_message("❌ There is no league to delete.",ephemeral=True);return
     async with aiosqlite.connect(DB)as db:
         await db.execute("UPDATE persistent_interactions SET active=0,updated_at=? WHERE guild_id=? AND view_type IN ('underdog','overseer','map_vote','schedule_confirm','result_confirm')",(datetime.now(timezone.utc).isoformat(),gid))
         await db.execute("DELETE FROM underdog_bans WHERE guild_id=?",(gid,))
@@ -2641,10 +2746,12 @@ async def team_kick(i,player:discord.Member):
     if player.id==i.user.id:await i.response.send_message("\u274c Can't self.",ephemeral=True);return
     t=await team_get(gid,d)
     if str(player.id)not in t["members"]:await i.response.send_message("\u274c Not on team.",ephemeral=True);return
+    if str(player.id)==str(t["captain_id"]):await i.response.send_message("\u274c You can't kick the primary captain. Ask a League Admin.",ephemeral=True);return
+    was_cap=str(player.id) in team_captain_ids(t)
     await i.response.defer()
-    async with aiosqlite.connect(DB)as db:await db.execute("DELETE FROM members WHERE guild_id=? AND team_name=? AND user_id=?",(gid,d.lower(),str(player.id)));await db.commit()
-    await rem_roles(i.guild,player,d)
-    t2=await team_get(gid,d)
+    async with aiosqlite.connect(DB)as db:await db.execute("DELETE FROM members WHERE guild_id=? AND team_name=? AND user_id=?",(gid,t["name"],str(player.id)));await db.commit()
+    await rem_roles(i.guild,player,d,was_cap)
+    t2=await normalize_captains(i.guild,gid,t["name"])
     if t2 and t2.get("thread_id"):
         th=i.guild.get_thread(int(t2["thread_id"]))
         if th:
@@ -2656,10 +2763,12 @@ async def team_kick(i,player:discord.Member):
 async def team_leave(i):
     gid=str(i.guild_id);uid=str(i.user.id);t=await team_by_player(gid,uid)
     if not t:await i.response.send_message("\u274c Not on team.",ephemeral=True);return
-    if t["captain_id"]==uid:await i.response.send_message("\u274c Captains use `/disband`.",ephemeral=True);return
+    if t["captain_id"]==uid:await i.response.send_message("\u274c The primary captain can't leave. Use `/captain swap` first, or `/disband`.",ephemeral=True);return
+    was_cap=uid in team_captain_ids(t)
     await i.response.defer()
     async with aiosqlite.connect(DB)as db:await db.execute("DELETE FROM members WHERE guild_id=? AND team_name=? AND user_id=?",(gid,t["name"],uid));await db.commit()
-    await rem_roles(i.guild,i.user,t["display"])
+    await rem_roles(i.guild,i.user,t["display"],was_cap)
+    await normalize_captains(i.guild,gid,t["name"])
     if not is_tester(i.user):await set_cooldown(gid,uid,t["mmr"])
     if t.get("thread_id"):
         th=i.guild.get_thread(int(t["thread_id"]))
@@ -2688,8 +2797,9 @@ async def disband(i):
             except:pass
     for uid in t["members"]:
         m=i.guild.get_member(int(uid))
-        if m:await rem_roles(i.guild,m,t["display"],uid==t["captain_id"])
-        if not is_tester(m):await set_cooldown(gid,uid,t["mmr"])
+        if m:await rem_roles(i.guild,m,t["display"],str(uid) in team_captain_ids(t))
+        # Members who already left the server still get the cooldown.
+        if not (m and is_tester(m)):await set_cooldown(gid,uid,t["mmr"])
     async with aiosqlite.connect(DB)as db:await db.execute("DELETE FROM members WHERE guild_id=? AND team_name=?",(gid,t["name"]));await db.execute("DELETE FROM teams WHERE guild_id=? AND name=?",(gid,t["name"]));await db.commit()
     await i.followup.send(f"\U0001f5d1\ufe0f **{t['display']}** disbanded.")
     await log_team_action(i.guild,f"\U0001f5d1\ufe0f Team **{t['display']}** was disbanded by {i.user.mention}.")
@@ -2715,7 +2825,7 @@ async def deleteteam(i,name:str):
             except:pass
     for uid in t["members"]:
         m=i.guild.get_member(int(uid))
-        if m:await rem_roles(i.guild,m,t["display"],uid==t["captain_id"])
+        if m:await rem_roles(i.guild,m,t["display"],str(uid) in team_captain_ids(t))
     async with aiosqlite.connect(DB)as db:
         await db.execute("DELETE FROM members WHERE guild_id=? AND team_name=?",(gid,t["name"]))
         await db.execute("DELETE FROM teams WHERE guild_id=? AND name=?",(gid,t["name"]))
@@ -2963,16 +3073,75 @@ async def forcecaptainswap(i,team:str,new_captain:discord.Member):
     old_id=t["captain_id"]
     if str(new_captain.id)==old_id:await i.response.send_message("\u274c Already the captain.",ephemeral=True);return
     await i.response.defer()
+    # If the new primary was the second captain, the old primary (if still on
+    # the team) takes the second-captain slot so nobody holds both slots.
+    was_second=str(new_captain.id)==str(t.get("secondary_captain_id") or "")
+    old_on_team=old_id in t["members"]
+    new_sec=(old_id if old_on_team else None) if was_second else t.get("secondary_captain_id")
     async with aiosqlite.connect(DB)as db:
-        await db.execute("UPDATE teams SET captain_id=? WHERE guild_id=? AND name=?",(str(new_captain.id),gid,t["name"]));await db.commit()
+        await db.execute("UPDATE teams SET captain_id=?,secondary_captain_id=? WHERE guild_id=? AND name=?",(str(new_captain.id),new_sec,gid,t["name"]));await db.commit()
     cr=find_role(i.guild,"Captain")
     old_member=i.guild.get_member(int(old_id))
     if cr:
         try:
-            if old_member:await old_member.remove_roles(cr)
+            if old_member and not (was_second and old_on_team):await old_member.remove_roles(cr)
             await new_captain.add_roles(cr)
         except:pass
-    await i.followup.send(f"\U0001f451 **{t['display']}** captain is now {new_captain.mention}.")
+    extra=f" Previous captain <@{old_id}> is now the second captain." if was_second and old_on_team else ""
+    await i.followup.send(f"\U0001f451 **{t['display']}** captain is now {new_captain.mention}.{extra}")
+
+@bot.tree.command(name="removecaptain",description="Remove a player's captain powers; they stay on the team (League Admin only)")
+@app_commands.describe(player="Captain to remove",new_captain="Teammate to become main captain (only needed if the team has no second captain)")
+async def removecaptain_cmd(i,player:discord.Member,new_captain:discord.Member=None):
+    if not is_admin(i.user):await i.response.send_message(f"\u274c Need **{ADMIN_ROLE}**.",ephemeral=True);return
+    gid=str(i.guild_id);pid=str(player.id)
+    t=await team_by_player(gid,pid)
+    if not t:await i.response.send_message(f"\u274c {player.mention} isn't on a team.",ephemeral=True);return
+    cap_id=str(t["captain_id"]);sec_id=str(t.get("secondary_captain_id") or "")
+    if pid not in (cap_id,sec_id):
+        await i.response.send_message(f"\u274c {player.mention} isn't a captain of **{t['display']}**.",ephemeral=True);return
+    if new_captain is not None:
+        nid=str(new_captain.id)
+        if nid==pid:await i.response.send_message("\u274c The new captain must be a different player.",ephemeral=True);return
+        if nid not in [str(m) for m in t["members"]]:
+            await i.response.send_message(f"\u274c {new_captain.mention} isn't on **{t['display']}**.",ephemeral=True);return
+
+    if pid==sec_id:
+        # Removing the second captain: just clear the slot.
+        if new_captain is not None:
+            await i.response.send_message("\u274c `new_captain` is only used when removing the main captain.",ephemeral=True);return
+        new_cap,new_sec=cap_id,None
+        summary=f"{player.mention} is no longer second captain of **{t['display']}**."
+    else:
+        # Removing the main captain: someone must take over, because matches,
+        # pings and confirmations rely on every team having a main captain.
+        if new_captain is not None:
+            new_cap=str(new_captain.id)
+            new_sec=sec_id if sec_id and sec_id!=new_cap else None
+        elif sec_id:
+            new_cap,new_sec=sec_id,None
+        else:
+            await i.response.send_message(
+                f"\u274c **{t['display']}** has no second captain to take over. "
+                "Run the command again with `new_captain` set to a teammate.",ephemeral=True);return
+        summary=(f"{player.mention} is no longer captain of **{t['display']}**. "
+                 f"New main captain: <@{new_cap}>.")
+
+    await i.response.defer()
+    async with aiosqlite.connect(DB)as db:
+        await db.execute("UPDATE teams SET captain_id=?,secondary_captain_id=? WHERE guild_id=? AND name=?",(new_cap,new_sec,gid,t["name"]))
+        await db.commit()
+    cr=find_role(i.guild,"Captain")
+    if cr:
+        try:
+            if cr in player.roles:await player.remove_roles(cr,reason=f"Captain removed by {i.user}")
+            nm=i.guild.get_member(int(new_cap))
+            if nm and cr not in nm.roles:await nm.add_roles(cr,reason=f"Made captain of {t['display']} by {i.user}")
+        except Exception as e:
+            log.warning("removecaptain role update failed: %s",e)
+    await i.followup.send(f"\u265c {summary} They remain on the team as a player.")
+    await log_team_action(i.guild,f"\u265c {summary}")
+    await refresh_rosters(i.guild)
 
 @bot.tree.command(name="forcekick",description="Force remove a player from a team (League Admin only)")
 @app_commands.describe(team="Team name",player="Player to remove")
@@ -2982,7 +3151,7 @@ async def forcekick(i,team:str,player:discord.Member):
     if not t:await i.response.send_message("\u274c Team not found.",ephemeral=True);return
     if str(player.id)not in t["members"]:await i.response.send_message("\u274c Not on that team.",ephemeral=True);return
     await i.response.defer()
-    was_cap=str(player.id)==t["captain_id"]
+    was_cap=str(player.id) in team_captain_ids(t)
     async with aiosqlite.connect(DB)as db:
         await db.execute("DELETE FROM members WHERE guild_id=? AND team_name=? AND user_id=?",(gid,t["name"],str(player.id)));await db.commit()
     await rem_roles(i.guild,player,t["display"],was_cap)
@@ -2991,19 +3160,14 @@ async def forcekick(i,team:str,player:discord.Member):
         if th:
             try:await th.remove_user(player)
             except:pass
-    # If the kicked player was captain, promote the next member
+    # Repair captains: promote the second captain (or next member) if needed.
     if was_cap:
-        t2=await team_get(gid,t["name"])
+        t2=await normalize_captains(i.guild,gid,t["name"])
         if t2 and t2["members"]:
-            ncap=str(t2["members"][0])
-            async with aiosqlite.connect(DB)as db:
-                await db.execute("UPDATE teams SET captain_id=? WHERE guild_id=? AND name=?",(ncap,gid,t["name"]));await db.commit()
-            nm=i.guild.get_member(int(ncap))
-            cr=find_role(i.guild,"Captain")
-            if nm and cr:
-                try:await nm.add_roles(cr)
-                except:pass
-            await i.followup.send(f"\U0001f9b5 Removed {player.mention}. New captain: <@{ncap}>.")
+            if t2.get("promoted"):
+                await i.followup.send(f"\U0001f9b5 Removed {player.mention}. New captain: <@{t2['promoted']}>.")
+            else:
+                await i.followup.send(f"\U0001f9b5 Removed {player.mention} from **{t['display']}**.")
         else:
             if t.get("thread_id"):
                 th=i.guild.get_thread(int(t["thread_id"]))
@@ -3040,6 +3204,9 @@ async def forcenamechange(i,old_name:str,new_name:str):
         await db.execute("UPDATE members SET team_name=? WHERE guild_id=? AND team_name=?",(new_key,gid,old_key))
         await db.execute("UPDATE matches SET team1=? WHERE guild_id=? AND team1=?",(new_name,gid,old_disp))
         await db.execute("UPDATE matches SET team2=? WHERE guild_id=? AND team2=?",(new_name,gid,old_disp))
+        # Keep Underdog records pointing at the renamed team.
+        await db.execute("UPDATE underdog_bans SET underdog_team=? WHERE guild_id=? AND underdog_team=?",(new_name,gid,old_disp))
+        await db.execute("UPDATE underdog_bans SET opponent_team=? WHERE guild_id=? AND opponent_team=?",(new_name,gid,old_disp))
         await db.commit()
     if t.get("role_id"):
         role=i.guild.get_role(int(t["role_id"]))
@@ -3079,7 +3246,7 @@ async def schedulestatus(i):
         time_part=("\u274c Not scheduled")
         if sched:
             try:
-                dt=datetime.strptime(sched.replace(" GMT",""),SCHED_FMT).replace(year=now.year,tzinfo=timezone.utc)
+                dt=parse_stored_schedule(sched,now)
                 unix=int(dt.timestamp())
                 time_part=f"**{sched}** \u00b7 Your time: <t:{unix}:f>"
             except:time_part=f"**{sched}**"
@@ -3306,44 +3473,69 @@ async def _admin_post_results(i,gid,line):
 
     return False
 
-async def admin_close_win(i,gid,wk,wd,lk,ld,score,thread_id,reason):
-    wt=await team_get(gid,wk);lt=await team_get(gid,lk)
-    if not wt or not lt:
-        return {"results_sent":False,"thread_closed":False}
-
-    wmmr=int(wt["mmr"]);lmmr=int(lt["mmr"])
-    expected=0.5 if wmmr==lmmr else 1/(1+10**((lmmr-wmmr)/400))
-    try:our,their=map(int,score.split("-"))
-    except:our,their=3,0
-    delta=round(50*(1-expected)*{3:1.25,2:1.0,1:0.75}.get(abs(our-their),1.0))
-
+async def _admin_open_match(gid,thread_id):
     async with aiosqlite.connect(DB)as db:
-        await db.execute(
-            "UPDATE teams SET wins=wins+1,mmr=mmr+? WHERE guild_id=? AND name=?",
-            (delta,gid,wk)
-        )
-        await db.execute(
-            "UPDATE teams SET losses=losses+1,mmr=mmr-? WHERE guild_id=? AND name=?",
-            (delta,gid,lk)
-        )
-        await db.execute(
-            "UPDATE matches SET score=?,winner=?,reporter=?,close_reason=? "
-            "WHERE thread_id=? AND guild_id=? AND winner IS NULL",
-            (score,wd,str(i.user.id),reason,str(thread_id),gid)
+        db.row_factory=aiosqlite.Row
+        async with db.execute("SELECT * FROM matches WHERE thread_id=? AND guild_id=? AND winner IS NULL",(str(thread_id),gid))as cur:
+            row=await cur.fetchone()
+    return dict(row) if row else None
+
+async def _admin_claim_match(i,match_id,score,winner,reason):
+    """Mark the match resolved. Returns False if someone else already resolved it."""
+    async with aiosqlite.connect(DB)as db:
+        cur=await db.execute(
+            "UPDATE matches SET score=?,winner=?,reporter=?,close_reason=? WHERE id=? AND winner IS NULL",
+            (score,winner,str(i.user.id),reason,match_id)
         )
         await db.commit()
+        return cur.rowcount==1
 
-    w_after=wmmr+delta
-    l_after=lmmr-delta
-    results_sent=await _admin_post_results(
-        i,gid,
-        f"⚡ **{wd} {score} {ld}**\n"
-        f"Winner: **{wd}**\n"
-        f"**{wd}**: **{wmmr} → {w_after} MMR** (**+{delta} MMR**)\n"
-        f"**{ld}**: **{lmmr} → {l_after} MMR** (**-{delta} MMR**)\n"
-        f"Closed by an admin.\n"
-        f"📝 **Reason:** {reason}"
-    )
+FINALS_LABELS={1:"FINALS RESULT",2:"GRAND FINAL RESULT",3:"FINALS TIEBREAKER RESULT"}
+
+async def admin_close_win(i,gid,wk,wd,lk,ld,score,thread_id,reason):
+    fail={"results_sent":False,"thread_closed":False}
+    match=await _admin_open_match(gid,thread_id)
+    if not match:return fail
+    wt=await team_get(gid,wk);lt=await team_get(gid,lk)
+    if not wt or not lt:return fail
+    finals_type=int(match.get("is_finals") or 0)
+
+    # Claim the match first so a double submit can never apply MMR twice.
+    if not await _admin_claim_match(i,match["id"],score,wd,reason):return fail
+    await retire_match_interactions(gid,match["id"],thread_id)
+
+    if finals_type in (1,2,3):
+        # Finals, tiebreakers and the Grand Final never change regular-season MMR/W-L.
+        results_sent=await _admin_post_results(
+            i,gid,
+            f"\U0001f3c6 **{FINALS_LABELS[finals_type]}** \U0001f3c6\n\n"
+            f"**{wd} {score} {ld}**\n"
+            f"Closed by an admin. No regular-season MMR or W/L changes.\n"
+            f"📝 **Reason:** {reason}"
+        )
+        try:await update_finals_bracket(i.guild,gid)
+        except Exception as e:log.warning("Finals bracket update after admin close: %s",e)
+    else:
+        wmmr=int(wt["mmr"]);lmmr=int(lt["mmr"])
+        expected=0.5 if wmmr==lmmr else 1/(1+10**((lmmr-wmmr)/400))
+        try:our,their=map(int,score.split("-"))
+        except:our,their=3,0
+        delta=round(50*(1-expected)*{3:1.25,2:1.0,1:0.75}.get(abs(our-their),1.0))
+        async with aiosqlite.connect(DB)as db:
+            await db.execute("UPDATE teams SET wins=wins+1,mmr=mmr+? WHERE guild_id=? AND name=?",(delta,gid,wk))
+            await db.execute("UPDATE teams SET losses=losses+1,mmr=mmr-? WHERE guild_id=? AND name=?",(delta,gid,lk))
+            await db.commit()
+        w_after=wmmr+delta
+        l_after=lmmr-delta
+        results_sent=await _admin_post_results(
+            i,gid,
+            f"⚡ **{wd} {score} {ld}**\n"
+            f"Winner: **{wd}**\n"
+            f"**{wd}**: **{wmmr} → {w_after} MMR** (**+{delta} MMR**)\n"
+            f"**{ld}**: **{lmmr} → {l_after} MMR** (**-{delta} MMR**)\n"
+            f"Closed by an admin.\n"
+            f"📝 **Reason:** {reason}"
+        )
     thread_closed=await _admin_close_thread(
         i,thread_id,
         f"🔒 Match closed by an admin: **{wd} {score} {ld}**.\n"
@@ -3354,30 +3546,37 @@ async def admin_close_win(i,gid,wk,wd,lk,ld,score,thread_id,reason):
     return {"results_sent":results_sent,"thread_closed":thread_closed}
 
 async def admin_close_both(i,gid,k1,d1,k2,d2,thread_id,reason):
+    fail={"results_sent":False,"thread_closed":False}
+    match=await _admin_open_match(gid,thread_id)
+    if not match:return fail
     t1=await team_get(gid,k1);t2=await team_get(gid,k2)
-    if not t1 or not t2:
-        return {"results_sent":False,"thread_closed":False}
-    m1=int(t1["mmr"]);m2=int(t2["mmr"])
-    async with aiosqlite.connect(DB)as db:
-        await db.execute(
-            "UPDATE teams SET mmr=mmr-10 WHERE guild_id=? AND name IN (?,?)",
-            (gid,k1,k2)
-        )
-        await db.execute(
-            "UPDATE matches SET score='forfeit',winner='both-forfeit',reporter=?,close_reason=? "
-            "WHERE thread_id=? AND guild_id=? AND winner IS NULL",
-            (str(i.user.id),reason,str(thread_id),gid)
-        )
-        await db.commit()
+    if not t1 or not t2:return fail
+    finals_type=int(match.get("is_finals") or 0)
+    if not await _admin_claim_match(i,match["id"],"forfeit","both-forfeit",reason):return fail
+    await retire_match_interactions(gid,match["id"],thread_id)
 
-    results_sent=await _admin_post_results(
-        i,gid,
-        f"⚠️ **{d1} vs {d2}**\n"
-        f"**{d1}**: **{m1} → {m1-10} MMR** (**-10 MMR**)\n"
-        f"**{d2}**: **{m2} → {m2-10} MMR** (**-10 MMR**)\n"
-        f"Both teams forfeit - no W/L change.\n"
-        f"📝 **Reason:** {reason}"
-    )
+    if finals_type in (1,2,3):
+        results_sent=await _admin_post_results(
+            i,gid,
+            f"⚠️ **{FINALS_LABELS[finals_type]}: {d1} vs {d2}**\n"
+            f"Both teams forfeit. No Finals Points and no regular-season MMR/W-L changes.\n"
+            f"📝 **Reason:** {reason}"
+        )
+        try:await update_finals_bracket(i.guild,gid)
+        except Exception as e:log.warning("Finals bracket update after admin close: %s",e)
+    else:
+        m1=int(t1["mmr"]);m2=int(t2["mmr"])
+        async with aiosqlite.connect(DB)as db:
+            await db.execute("UPDATE teams SET mmr=mmr-10 WHERE guild_id=? AND name IN (?,?)",(gid,k1,k2))
+            await db.commit()
+        results_sent=await _admin_post_results(
+            i,gid,
+            f"⚠️ **{d1} vs {d2}**\n"
+            f"**{d1}**: **{m1} → {m1-10} MMR** (**-10 MMR**)\n"
+            f"**{d2}**: **{m2} → {m2-10} MMR** (**-10 MMR**)\n"
+            f"Both teams forfeit - no W/L change.\n"
+            f"📝 **Reason:** {reason}"
+        )
     thread_closed=await _admin_close_thread(
         i,thread_id,
         f"🔒 Match closed by an admin: **both teams forfeit**.\n"
@@ -3388,13 +3587,14 @@ async def admin_close_both(i,gid,k1,d1,k2,d2,thread_id,reason):
     return {"results_sent":results_sent,"thread_closed":thread_closed}
 
 async def admin_close_cancel(i,gid,d1,d2,thread_id,reason):
-    async with aiosqlite.connect(DB)as db:
-        await db.execute(
-            "UPDATE matches SET score='canceled',winner='canceled',reporter=?,close_reason=? "
-            "WHERE thread_id=? AND guild_id=? AND winner IS NULL",
-            (str(i.user.id),reason,str(thread_id),gid)
-        )
-        await db.commit()
+    fail={"results_sent":False,"thread_closed":False}
+    match=await _admin_open_match(gid,thread_id)
+    if not match:return fail
+    if not await _admin_claim_match(i,match["id"],"canceled","canceled",reason):return fail
+    await retire_match_interactions(gid,match["id"],thread_id)
+    if int(match.get("is_finals") or 0) in (1,2,3):
+        try:await update_finals_bracket(i.guild,gid)
+        except Exception as e:log.warning("Finals bracket update after admin close: %s",e)
 
     results_sent=await _admin_post_results(
         i,gid,
@@ -3460,11 +3660,26 @@ async def captain_swap(i,player:discord.Member):
     gid=str(i.guild_id);t=await team_get(gid,d)
     if str(player.id)not in t["members"]:await i.response.send_message("\u274c Not on team.",ephemeral=True);return
     if player.id==i.user.id:await i.response.send_message("\u274c Already.",ephemeral=True);return
+    uid=str(i.user.id);pid=str(player.id)
+    cap_id=str(t["captain_id"]);sec_id=str(t.get("secondary_captain_id") or "")
+    if uid==cap_id:
+        # Primary hands over the main captaincy.
+        if pid==sec_id:
+            # Swap slots: both stay captains.
+            new_cap,new_sec,remove_from_me=pid,uid,False
+        else:
+            new_cap,new_sec,remove_from_me=pid,(sec_id or None),True
+    else:
+        # The second captain hands over their own (second) captain slot.
+        if pid==cap_id:await i.response.send_message("\u274c That player is already the primary captain.",ephemeral=True);return
+        new_cap,new_sec,remove_from_me=cap_id,pid,True
     await i.response.defer()
-    async with aiosqlite.connect(DB)as db:await db.execute("UPDATE teams SET captain_id=? WHERE guild_id=? AND name=?",(str(player.id),gid,t["name"]));await db.commit()
+    async with aiosqlite.connect(DB)as db:await db.execute("UPDATE teams SET captain_id=?,secondary_captain_id=? WHERE guild_id=? AND name=?",(new_cap,new_sec,gid,t["name"]));await db.commit()
     cr=find_role(i.guild,"Captain")
     if cr:
-        try:await i.user.remove_roles(cr);await player.add_roles(cr)
+        try:
+            if remove_from_me:await i.user.remove_roles(cr)
+            await player.add_roles(cr)
         except:pass
     await i.followup.send(f"\U0001f451 Capt of **{d}** \u2192 {player.mention}.")
     await log_team_action(i.guild,f"\U0001f451 Captain of **{d}** transferred from {i.user.mention} to {player.mention}.")
@@ -3860,8 +4075,11 @@ async def teaminfoall_cmd(i):
 @tasks.loop(minutes=1)
 async def leaderboard_refresh():
     for g in bot.guilds:
-        await refresh_leaderboard(g)
-        await refresh_rosters(g)
+        try:
+            await refresh_leaderboard(g)
+            await refresh_rosters(g)
+        except Exception:
+            log.exception("Leaderboard refresh failed for guild %s",getattr(g,"id","?"))
 @leaderboard_refresh.before_loop
 async def lb_bef():await bot.wait_until_ready()
 
@@ -3902,25 +4120,28 @@ async def weekly_check():
     cycle_key=cycle_date.isoformat()
 
     for g in bot.guilds:
-        gid=str(g.id)
-        c=await cfg_get(gid)
-        if not c:continue
+        try:
+            gid=str(g.id)
+            c=await cfg_get(gid)
+            if not c:continue
 
-        async with aiosqlite.connect(DB) as db:
-            db.row_factory=aiosqlite.Row
-            async with db.execute(
-                "SELECT weeks_done,last_generation_cycle FROM season WHERE guild_id=?",
-                (gid,)
-            ) as cur:
-                season=await cur.fetchone()
+            async with aiosqlite.connect(DB) as db:
+                db.row_factory=aiosqlite.Row
+                async with db.execute(
+                    "SELECT weeks_done,last_generation_cycle FROM season WHERE guild_id=?",
+                    (gid,)
+                ) as cur:
+                    season=await cur.fetchone()
 
-        if not season:continue
+            if not season:continue
 
-        # If this Sunday's generation has already happened, do nothing.
-        if season["last_generation_cycle"]==cycle_key:
-            continue
+            # If this Sunday's generation has already happened, do nothing.
+            if season["last_generation_cycle"]==cycle_key:
+                continue
 
-        await gen_matches(g,c,force=False)
+            await gen_matches(g,c,force=False)
+        except Exception:
+            log.exception("Weekly match generation failed for guild %s",getattr(g,"id","?"))
 @weekly_check.before_loop
 async def bef():await bot.wait_until_ready()
 
@@ -3929,150 +4150,158 @@ async def scrim_check():
     now=datetime.now(timezone.utc)
     hour=now.hour;minute=now.minute
     for g in bot.guilds:
-        gid=str(g.id)
-        # Expire timed scrim bans even when the guild currently has no Scrims category.
-        async with aiosqlite.connect(DB) as db:
-            async with db.execute(
-                "SELECT user_id FROM scrim_bans WHERE guild_id=? AND expires_at IS NOT NULL AND expires_at<=?",
-                (gid,int(now.timestamp()))
-            ) as cur:
-                expired=[row[0] for row in await cur.fetchall()]
-        if expired:
-            ban_role=find_role(g,SCRIM_BAN_ROLE)
-            for expired_uid in expired:
-                member=g.get_member(int(expired_uid))
-                if member and ban_role and ban_role in member.roles:
-                    try:
-                        await member.remove_roles(ban_role,reason="Timed scrim ban expired")
-                    except Exception as e:
-                        log.warning("Could not expire scrim ban for %s in %s: %s",expired_uid,gid,e)
-                        continue
-                async with aiosqlite.connect(DB) as db:
-                    await db.execute("DELETE FROM scrim_bans WHERE guild_id=? AND user_id=?",(gid,expired_uid))
-                    await db.commit()
-        msc=None
-        for cat in g.categories:
-            if cat.name=="Scrims":
-                for ch in cat.text_channels:
-                    if ch.name=="mixed-scrims":msc=ch;break
-        if not msc:continue
-        if not has_scrims(g):continue
+        try:
+            gid=str(g.id)
+            # Expire timed scrim bans even when the guild currently has no Scrims category.
+            async with aiosqlite.connect(DB) as db:
+                async with db.execute(
+                    "SELECT user_id FROM scrim_bans WHERE guild_id=? AND expires_at IS NOT NULL AND expires_at<=?",
+                    (gid,int(now.timestamp()))
+                ) as cur:
+                    expired=[row[0] for row in await cur.fetchall()]
+            if expired:
+                ban_role=find_role(g,SCRIM_BAN_ROLE)
+                for expired_uid in expired:
+                    member=g.get_member(int(expired_uid))
+                    if member and ban_role and ban_role in member.roles:
+                        try:
+                            await member.remove_roles(ban_role,reason="Timed scrim ban expired")
+                        except Exception as e:
+                            log.warning("Could not expire scrim ban for %s in %s: %s",expired_uid,gid,e)
+                            continue
+                    async with aiosqlite.connect(DB) as db:
+                        await db.execute("DELETE FROM scrim_bans WHERE guild_id=? AND user_id=?",(gid,expired_uid))
+                        await db.commit()
+            msc=None
+            for cat in g.categories:
+                if cat.name=="Scrims":
+                    for ch in cat.text_channels:
+                        if ch.name=="mixed-scrims":msc=ch;break
+            if not msc:continue
+            if not has_scrims(g):continue
 
-        # Every 5 min - refresh embeds for every still-active scrim.
-        # Do not filter by calendar date: a scrim's SID/unix_time is its identity.
-        if minute%5==0:
-            for s in await all_scrims(gid):
-                await update_scrim_embed(s["sid"])
+            # Every 5 min - refresh embeds for every still-active scrim.
+            # Do not filter by calendar date: a scrim's SID/unix_time is its identity.
+            if minute%5==0:
+                for s in await all_scrims(gid):
+                    await update_scrim_embed(s["sid"])
 
-        # 5-min ping and auto-close, bound to each scrim's unique SID/time.
-        for sess in await all_scrims(gid):
-            sid=sess["sid"]
-            if not sess.get("unix_time"):continue
-            dt=datetime.fromtimestamp(sess["unix_time"],tz=timezone.utc)
-            diff=(dt-now).total_seconds()
-            if 0<diff<=300 and not sess.get("pinged"):
-                members=await scrim_signups_active(sid)
-                if members:
-                    pings=" ".join(f"<@{uid}>"for uid in members)
-                    txt=f"\U0001f514 **Scrim starting in 5 minutes!**\n\nGet a lobby ready and drop the code in this chat.\n{pings}"
-                    th=g.get_thread(int(sess["thread_id"]))if sess.get("thread_id")else None
-                    if th:
-                        try:await th.send(txt)
-                        except:pass
-                    else:
-                        await msc.send(txt)
+            # 5-min ping and auto-close, bound to each scrim's unique SID/time.
+            for sess in await all_scrims(gid):
+                sid=sess["sid"]
+                if not sess.get("unix_time"):continue
+                dt=datetime.fromtimestamp(sess["unix_time"],tz=timezone.utc)
+                diff=(dt-now).total_seconds()
+                if 0<diff<=300 and not sess.get("pinged"):
+                    members=await scrim_signups_active(sid)
+                    if members:
+                        pings=" ".join(f"<@{uid}>"for uid in members)
+                        txt=f"\U0001f514 **Scrim starting in 5 minutes!**\n\nGet a lobby ready and drop the code in this chat.\n{pings}"
+                        th=g.get_thread(int(sess["thread_id"]))if sess.get("thread_id")else None
+                        if th:
+                            try:await th.send(txt)
+                            except:pass
+                        else:
+                            await msc.send(txt)
+                    async with aiosqlite.connect(DB)as db:
+                        await db.execute("UPDATE scrim_v2 SET pinged=1 WHERE sid=?",(sid,));await db.commit()
+                retry_at=sess.get("cleanup_retry_at")
+                if diff<=-5400 and (not retry_at or int(retry_at)<=int(now.timestamp())):
+                    await close_scrim(sid,sess)
+                    continue
+            # Midnight cleanup of leftover rows from previous days.
+            # Timed scrims are closed by close_scrim() 90 min after start (which also
+            # deletes their thread/message), so only untimed legacy rows are purged
+            # here. This avoids wiping a scrim that started late yesterday and is
+            # still in progress just after midnight.
+            if hour==0 and minute==0:
+                today=now.strftime("%Y-%m-%d")
                 async with aiosqlite.connect(DB)as db:
-                    await db.execute("UPDATE scrim_v2 SET pinged=1 WHERE sid=?",(sid,));await db.commit()
-            retry_at=sess.get("cleanup_retry_at")
-            if diff<=-5400 and (not retry_at or int(retry_at)<=int(now.timestamp())):
-                await close_scrim(sid,sess)
-                continue
-        # Midnight cleanup
-        if hour==0 and minute==0:
-            async with aiosqlite.connect(DB)as db:
-                await db.execute("DELETE FROM scrim_signups_v2 WHERE guild_id=? AND sid IN (SELECT sid FROM scrim_v2 WHERE guild_id=? AND date<?)",(gid,gid,today))
-                await db.execute("DELETE FROM scrim_v2 WHERE guild_id=? AND date<?",(gid,today));await db.commit()
+                    await db.execute("DELETE FROM scrim_signups_v2 WHERE guild_id=? AND sid IN (SELECT sid FROM scrim_v2 WHERE guild_id=? AND date<? AND unix_time IS NULL)",(gid,gid,today))
+                    await db.execute("DELETE FROM scrim_v2 WHERE guild_id=? AND date<? AND unix_time IS NULL",(gid,today));await db.commit()
+        except Exception:
+            log.exception("Scrim check failed for guild %s",getattr(g,"id","?"))
 
 @scrim_check.before_loop
 async def scrim_bef():await bot.wait_until_ready()
 
 @tasks.loop(minutes=1)
 async def match_reminders():
-    now=datetime.now(timezone.utc)
-    async with aiosqlite.connect(DB)as db:
-        db.row_factory=aiosqlite.Row
-        async with db.execute(
-            "SELECT * FROM matches WHERE scheduled IS NOT NULL "
-            "AND winner IS NULL AND score IS NULL"
-        )as c:
-            rows=await c.fetchall()
+    try:
+        now=datetime.now(timezone.utc)
+        async with aiosqlite.connect(DB)as db:
+            db.row_factory=aiosqlite.Row
+            async with db.execute(
+                "SELECT * FROM matches WHERE scheduled IS NOT NULL "
+                "AND winner IS NULL AND score IS NULL"
+            )as c:
+                rows=await c.fetchall()
 
-    for row in rows:
-        row=dict(row)
-        sched=row.get("scheduled")
-        if not sched:continue
+        for row in rows:
+            row=dict(row)
+            sched=row.get("scheduled")
+            if not sched:continue
 
-        try:
-            # Schedules are stored as "DD Mon HH:MM GMT". Include the year
-            # explicitly so Python 3.13 does not warn about yearless dates.
-            dt=datetime.strptime(
-                f"{now.year} {sched.replace(' GMT','')}",
-                "%Y %d %b %H:%M"
-            ).replace(tzinfo=timezone.utc)
-        except Exception as e:
-            log.warning("Could not parse scheduled match %s (%s): %s",row.get("id"),sched,e)
-            continue
-
-        diff=(dt-now).total_seconds()
-
-        # Normal case: send around 1 hour before the match.
-        # Restart-safe case: if the bot was offline during that exact window,
-        # send the reminder when it comes back online, as long as the match
-        # has not started and is no more than 1 hour overdue.
-        if not (0 <= diff <= 3660 or -3600 < diff < 0):
-            continue
-        if row.get("reminder_sent",0):
-            continue
-
-        g=bot.get_guild(int(row["guild_id"]))
-        if not g:continue
-
-        th=None
-        if row.get("thread_id"):
-            try:th=g.get_thread(int(row["thread_id"]))
-            except:th=None
-            if th is None:
-                try:th=await g.fetch_channel(int(row["thread_id"]))
-                except Exception as e:
-                    log.warning("Could not fetch match thread %s: %s",row["thread_id"],e)
-                    th=None
-        if not th:continue
-
-        unix=int(dt.timestamp())
-        overseer_ping=""
-        overseer_id=row.get("overseer_id")
-        if overseer_id:
             try:
-                overseer_member=g.get_member(int(overseer_id))
-                if overseer_member:
-                    overseer_ping=f" {overseer_member.mention}"
-            except Exception:
-                pass
+                # Schedules are stored as "DD Mon HH:MM GMT". Include the year
+                # explicitly so Python 3.13 does not warn about yearless dates.
+                dt=parse_stored_schedule(sched,now)
+            except Exception as e:
+                log.warning("Could not parse scheduled match %s (%s): %s",row.get("id"),sched,e)
+                continue
 
-        try:
-            minutes_remaining=max(1,int(diff // 60))
-            await th.send(
-                f"⏰ **Match starts in {minutes_remaining} minutes!** <t:{unix}:f>{overseer_ping}\n\n"
-                "Both teams be ready! Use `/match result` after the match."
-            )
-            async with aiosqlite.connect(DB)as db2:
-                await db2.execute(
-                    "UPDATE matches SET reminder_sent=1 WHERE id=? AND reminder_sent=0",
-                    (row["id"],)
+            diff=(dt-now).total_seconds()
+
+            # Normal case: send around 1 hour before the match.
+            # Restart-safe case: if the bot was offline during that exact window,
+            # send the reminder when it comes back online, as long as the match
+            # has not started and is no more than 1 hour overdue.
+            if not (0 <= diff <= 3660 or -3600 < diff < 0):
+                continue
+            if row.get("reminder_sent",0):
+                continue
+
+            g=bot.get_guild(int(row["guild_id"]))
+            if not g:continue
+
+            th=None
+            if row.get("thread_id"):
+                try:th=g.get_thread(int(row["thread_id"]))
+                except:th=None
+                if th is None:
+                    try:th=await g.fetch_channel(int(row["thread_id"]))
+                    except Exception as e:
+                        log.warning("Could not fetch match thread %s: %s",row["thread_id"],e)
+                        th=None
+            if not th:continue
+
+            unix=int(dt.timestamp())
+            overseer_ping=""
+            overseer_id=row.get("overseer_id")
+            if overseer_id:
+                try:
+                    overseer_member=g.get_member(int(overseer_id))
+                    if overseer_member:
+                        overseer_ping=f" {overseer_member.mention}"
+                except Exception:
+                    pass
+
+            try:
+                minutes_remaining=max(1,int(diff // 60))
+                await th.send(
+                    f"⏰ **Match starts in {minutes_remaining} minutes!** <t:{unix}:f>{overseer_ping}\n\n"
+                    "Both teams be ready! Use `/match result` after the match."
                 )
-                await db2.commit()
-        except Exception as e:
-            log.warning("Match reminder failed for %s: %s",row["id"],e)
+                async with aiosqlite.connect(DB)as db2:
+                    await db2.execute(
+                        "UPDATE matches SET reminder_sent=1 WHERE id=? AND reminder_sent=0",
+                        (row["id"],)
+                    )
+                    await db2.commit()
+            except Exception as e:
+                log.warning("Match reminder failed for %s: %s",row["id"],e)
+    except Exception:
+        log.exception("Match reminder check failed")
 
 @match_reminders.before_loop
 async def mr_bef():await bot.wait_until_ready()
@@ -4110,25 +4339,15 @@ async def on_member_remove(member):
     gid=str(member.guild.id);uid=str(member.id)
     t=await team_by_player(gid,uid)
     if not t:return
-    was_cap=t["captain_id"]==uid
     async with aiosqlite.connect(DB)as db:
         await db.execute("DELETE FROM members WHERE guild_id=? AND team_name=? AND user_id=?",(gid,t["name"],uid))
         await db.commit()
-    # If they were captain, promote the next member
-    if was_cap:
-        t2=await team_get(gid,t["name"])
-        if t2 and t2["members"]:
-            ncap=str(t2["members"][0])
-            async with aiosqlite.connect(DB)as db:
-                await db.execute("UPDATE teams SET captain_id=? WHERE guild_id=? AND name=?",(ncap,gid,t["name"]));await db.commit()
-            nm=member.guild.get_member(int(ncap))
-            cr=find_role(member.guild,"Captain")
-            if nm and cr:
-                try:await nm.add_roles(cr)
-                except:pass
-        else:
-            async with aiosqlite.connect(DB)as db:
-                await db.execute("DELETE FROM teams WHERE guild_id=? AND name=?",(gid,t["name"]));await db.commit()
+    # Repair captains (clears a departed second captain, promotes if the
+    # primary left). An empty team is removed.
+    t2=await normalize_captains(member.guild,gid,t["name"])
+    if t2 is not None and not t2["members"]:
+        async with aiosqlite.connect(DB)as db:
+            await db.execute("DELETE FROM teams WHERE guild_id=? AND name=?",(gid,t["name"]));await db.commit()
     await refresh_leaderboard(member.guild)
     await refresh_rosters(member.guild)
 
@@ -4211,13 +4430,15 @@ async def backfill_legacy_persistent_interactions():
 async def on_ready():
     await init_db()
     await g_init_db()
-    global _persistent_restore_done
+    global _persistent_restore_done,_first_ready_done
     _register_persistent_factories()
     if not _persistent_restore_done:
         await backfill_legacy_persistent_interactions()
         await restore_persistent_interactions()
         _persistent_restore_done=True
-    bot.add_view(GRegistrationView())
+    first_ready=not _first_ready_done
+    if first_ready:
+        bot.add_view(GRegistrationView())
     pending_g=await g_db("SELECT match_no,winner,score,reporter FROM gounament_matches WHERE status='awaiting_confirmation'",fetch=True,many=True)
     async with aiosqlite.connect(DB) as db:
         async with db.execute("SELECT object_id FROM persistent_interactions WHERE view_type='g_confirm_result' AND active=1") as cur:
@@ -4226,16 +4447,27 @@ async def on_ready():
         if gm['winner'] and gm['score'] and gm['reporter'] and str(gm['match_no']) not in centrally_restored_g:
             # Legacy tournament confirmations created before the central registry.
             bot.add_view(GConfirmResultView(gm['match_no'],gm['winner'],gm['score'],gm['reporter']))
-    for guild in bot.guilds:
-        bot.tree.copy_global_to(guild=guild)
-        await bot.tree.sync(guild=guild)
-    bot.tree.clear_commands(guild=None)
-    await bot.tree.sync()
-    log.info("\u2705 %s | synced to %d guild(s)",bot.user,len(bot.guilds))
-    weekly_check.start()
-    scrim_check.start()
-    match_reminders.start()
-    leaderboard_refresh.start()
+    # on_ready fires again after every reconnect: only sync commands once.
+    if first_ready:
+        for guild in bot.guilds:
+            bot.tree.copy_global_to(guild=guild)
+            await bot.tree.sync(guild=guild)
+        # Remove the stale GLOBAL command copies on Discord's side, then put the
+        # commands back into the in-memory global tree so later copy_global_to()
+        # calls (new servers via on_guild_join) still have commands to copy.
+        saved_global=list(bot.tree.get_commands(guild=None))
+        bot.tree.clear_commands(guild=None)
+        await bot.tree.sync()
+        for cmd in saved_global:
+            bot.tree.add_command(cmd)
+        _first_ready_done=True
+        log.info("\u2705 %s | synced to %d guild(s)",bot.user,len(bot.guilds))
+    else:
+        log.info("Reconnected as %s; command sync skipped.",bot.user)
+    if not weekly_check.is_running():weekly_check.start()
+    if not scrim_check.is_running():scrim_check.start()
+    if not match_reminders.is_running():match_reminders.start()
+    if not leaderboard_refresh.is_running():leaderboard_refresh.start()
 
 
 # ========================= GOUNAMENT (1v1 TOURNAMENT) =========================
